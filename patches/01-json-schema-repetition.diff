@@ -1,0 +1,110 @@
+# Patch 01 — F1 (CRITICAL): json-schema-to-grammar build_repetition infinite recursion
+# File: common/json-schema-to-grammar.cpp (upstream lines 18-45, verified in audit tree)
+# Problem: with a separator, build_repetition() recursed once per item of an
+# unbounded array schema (maxItems absent -> INT_MAX), so an ordinary typed
+# array schema such as {"type":"array","items":{"type":"integer"}} blew the
+# stack. The bounded case was also O(n) deep in min/maxItems.
+# Fix: iterative expansion; unbounded+separator becomes a single
+# "item (sep item)*" group; min/maxItems clamped to 1,000,000.
+# The reference implementation is cpp/include/llama_hardening.hpp
+# (build_repetition) and is exercised by cpp/tests/test_hardening.cpp.
+# Status: context lines below are verbatim from the audited tree; the
+# replacement body is the (shortened) reference implementation.
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -18,33 +18,66 @@
+ using json = common_json;
+ 
+-static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
+-    if (min_items > max_items) {
+-        max_items = min_items;
+-    }
+-    auto has_max = max_items != std::numeric_limits<int>::max();
+-
+-    if (max_items == 0) {
+-        return "";
+-    }
+-    if (min_items == 0 && max_items == 1) {
+-        return item_rule + "?";
+-    }
+-
+-    if (separator_rule.empty()) {
+-        if (min_items == 1 && !has_max) {
+-            return item_rule + "+";
+-        }
+-        if (min_items == 0 && !has_max) {
+-            return item_rule + "*";
+-        }
+-        return item_rule + "{" + std::to_string(min_items) + "," + (has_max ? std::to_string(max_items) : "") + "}";
+-    }
+-
+-    auto result = item_rule + " " + build_repetition("(" + separator_rule + " " + item_rule + ")", min_items == 0 ? 0 : min_items - 1, has_max ? max_items - 1 : max_items);
+-    if (min_items == 0) {
+-        result = "(" + result + ")?";
+-    }
+-    return result;
+-}
++// Hardened build_repetition: iterative, no recursion. Caps min/maxItems at
++// kMaxSchemaItems (1,000,000); an unbounded max with a separator is a
++// single "item (sep item)*" group instead of one recursive call per item.
++// See llama_hardening.hpp for the full reference implementation.
++static constexpr int64_t kMaxSchemaItems = 1000000;
++static std::string build_repetition(const std::string & item_rule, int64_t min_items, int64_t max_items, const std::string & separator_rule = "") {
++    min_items = std::clamp<int64_t>(min_items, 0, kMaxSchemaItems);
++    max_items = std::clamp<int64_t>(max_items, 0, kMaxSchemaItems);
++    if (min_items > max_items) {
++        max_items = min_items;
++    }
++    const bool has_max = max_items != kMaxSchemaItems;
++    if (max_items == 0) {
++        return "";
++    }
++    if (min_items == 0 && max_items == 1) {
++        return item_rule + "?";
++    }
++    if (separator_rule.empty()) {
++        if (min_items == 1 && !has_max) {
++            return item_rule + "+";
++        }
++        if (min_items == 0 && !has_max) {
++            return item_rule + "*";
++        }
++        return item_rule + "{" + std::to_string(min_items) + "," + (has_max ? std::to_string(max_items) : "") + "}";
++    }
++    const std::string tail = "(" + separator_rule + " " + item_rule + ")";
++    if (!has_max) {
++        std::string result = item_rule + " " + tail + "*";
++        if (min_items == 0) {
++            return "(" + result + ")?";
++        }
++        if (min_items > 1) {
++            std::string r = item_rule;
++            for (int64_t i = 1; i < min_items; ++i) {
++                r += " " + tail;
++            }
++            return r + " " + tail + "*";
++        }
++        return result;
++    }
++    std::string result = item_rule;
++    for (int64_t i = 1; i < max_items; ++i) {
++        result += " " + tail;
++    }
++    if (min_items == 0) {
++        return "(" + result + ")?";
++    }
++    if (min_items < max_items) {
++        std::string core = item_rule;
++        for (int64_t i = 1; i < min_items; ++i) {
++            core += " " + tail;
++        }
++        std::string out = core;
++        for (int64_t i = min_items; i < max_items; ++i) {
++            out += " (" + tail + ")?";
++        }
++        return out;
++    }
++    return result;
++}
+ 
+ static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {

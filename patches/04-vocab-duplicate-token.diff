@@ -1,0 +1,28 @@
+# Patch 04 — GGUF M1: duplicate tokenizer tokens must throw, not abort
+# File: src/llama-vocab.cpp (verified lines 2868-2905)
+# Problem: a GGUF file with two identical tokenizer tokens silently
+# overwrote token_to_id[word], then GGML_ASSERT(id_to_token.size() ==
+# token_to_id.size()) aborted the whole process. A malformed model file
+# must be a load error, never a process abort.
+# Fix: detect the duplicate at insert time and throw std::runtime_error.
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2878,2 +2878,8 @@
+-        token_to_id[word] = i;
++        // Hardened (M1): duplicate tokens are a corrupt-model error, not
++        // a reason to abort the process. Throw so the caller can report
++        // the load failure instead of crashing.
++        if (token_to_id.find(word) != token_to_id.end()) {
++            throw std::runtime_error("duplicate token '" + word + "' at index " + std::to_string(i));
++        }
++        token_to_id[word] = i;
+         max_token_len = std::max(max_token_len, (int) word.size());
+@@ -2903,5 +2909,7 @@
+         }
+     }
+-    GGML_ASSERT(id_to_token.size() == token_to_id.size());
++    if (id_to_token.size() != token_to_id.size()) {
++        throw std::runtime_error("tokenizer token count mismatch after loading tokens");
++    }
+ 
+     // hybriddna: the marker suffix kept k-mer ids distinct in token_to_id; erase

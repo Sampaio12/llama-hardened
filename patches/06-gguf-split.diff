@@ -1,0 +1,50 @@
+# Patch 06 — GGUF M6/M7: gguf-split metadata type checks, --split-max-tensors
+# validation, duplicate-tensor handling
+# Files: tools/gguf-split/gguf-split.cpp (atoi line 140, should_split line
+# 293, split metadata lines 459-462, all verified), ggml/src/gguf.cpp
+# (gguf_add_tensor duplicate abort, line 1410, verified)
+# Problem: split metadata was read with gguf_get_val_u16() without first
+# checking gguf_get_kv_type(); --split-max-tensors 0 made should_split()
+# divide by zero (i_tensor % 0); a duplicate tensor aborted the process
+# via GGML_ABORT in gguf_add_tensor().
+# Fix: check kv types before reading values; reject --split-max-tensors
+# <= 0 at parse time; guard the modulo; throw instead of aborting on a
+# duplicate tensor.
+--- a/tools/gguf-split/gguf-split.cpp
++++ b/tools/gguf-split/gguf-split.cpp
+@@ -140,2 +140,9 @@
+-            params.n_split_tensors = atoi(argv[arg_idx]);
++            // Hardened (M7): atoi() silently returns 0 on garbage and 0
++            // divides by zero in should_split(). Require a positive int.
++            char * end = nullptr;
++            long n = std::strtol(argv[arg_idx], &end, 10);
++            if (end == argv[arg_idx] || *end != '\0' || n <= 0 || n > INT_MAX) {
++                throw std::invalid_argument("error: --split-max-tensors must be a positive integer");
++            }
++            params.n_split_tensors = (int) n;
+         } else if (arg == "--split-max-size") {
+@@ -293,2 +300,2 @@
+-            return i_tensor > 0 && i_tensor < n_tensors && i_tensor % params.n_split_tensors == 0;
++            return i_tensor > 0 && i_tensor < n_tensors && params.n_split_tensors > 0 && i_tensor % params.n_split_tensors == 0;
+         }
+@@ -459,4 +466,14 @@
+             auto key_split_no    = gguf_find_key(ctx_gguf, LLM_KV_SPLIT_NO);
+             auto key_split_count = gguf_find_key(ctx_gguf, LLM_KV_SPLIT_COUNT);
++            // Hardened (M6): never read a KV value without checking its
++            // declared type first — a wrong-typed value is corrupt input.
++            if (key_split_no >= 0 && gguf_get_kv_type(ctx_gguf, key_split_no) != GGUF_TYPE_UINT16) {
++                fprintf(stderr, "\n%s: %s has wrong type for %s\n", __func__, split_path, LLM_KV_SPLIT_NO);
++                exit(EXIT_FAILURE);
++            }
++            if (key_split_count >= 0 && gguf_get_kv_type(ctx_gguf, key_split_count) != GGUF_TYPE_UINT16) {
++                fprintf(stderr, "\n%s: %s has wrong type for %s\n", __func__, split_path, LLM_KV_SPLIT_COUNT);
++                exit(EXIT_FAILURE);
++            }
+             if (key_split_no < 0 || gguf_get_val_u16(ctx_gguf, key_split_no) != i_split ||
+                 key_split_count < 0 || gguf_get_val_u16(ctx_gguf, key_split_count) != n_split) {
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -1410,2 +1410,2 @@
+-        GGML_ABORT("duplicate tensor name: %s", tensor->name);
++        throw std::runtime_error(std::string("duplicate tensor name: ") + tensor->name);
+     }

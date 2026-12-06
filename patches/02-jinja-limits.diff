@@ -1,0 +1,72 @@
+# Patch 02 — F2/F3: Jinja range() and string-repetition resource limits
+# Files: common/jinja/value.cpp (range, verified lines 443-484),
+#        common/jinja/runtime.cpp (string "*", verified lines 297-310)
+# Problem: range() built an unbounded value_array (range(0, 10**9) allocates
+# a billion ints); "x"*N appended in a loop with no size check, so a chat
+# template could force gigabytes of output.
+# Fix: cap range() at 100,000 elements (count computed in __int128 so
+# stop-start cannot overflow); pre-check repeat*size against a 1 MiB
+# output budget and throw before appending.
+# Reference implementation: cpp/include/llama_hardening.hpp
+# (safe_range_count, repeat_string_checked), tested in test_hardening.cpp.
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -466,15 +466,32 @@
+             auto out = mk_val<value_array>();
+             if (step == 0) {
+                 throw raised_exception("range() step argument must not be zero");
+             }
++            // Hardened (F2): cap the number of elements. Count in __int128
++            // so (stop - start) cannot overflow; refuse instead of building
++            // an unbounded array.
++            constexpr int64_t kMaxRangeElements = 100000;
++            __int128 count = 0;
++            if (step > 0) {
++                if (stop > start) {
++                    count = (static_cast<__int128>(stop) - start + step - 1) / step;
++                }
++            } else {
++                if (stop < start) {
++                    count = (static_cast<__int128>(start) - stop - step - 1) / (-step);
++                }
++            }
++            if (count > kMaxRangeElements) {
++                throw raised_exception("range() would produce more than 100000 elements");
++            }
+             if (step > 0) {
+                 for (int64_t i = start; i < stop; i += step) {
+                     out->push_back(mk_val<value_int>(i));
+                 }
+             } else {
+                 for (int64_t i = start; i > stop; i += step) {
+                     out->push_back(mk_val<value_int>(i));
+                 }
+             }
+             return out;
+         }},
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -297,14 +314,23 @@
+     if (op.value == "*" &&
+             ((is_val<value_string>(left_val) && is_val<value_int>(right_val)) ||
+              (is_val<value_int>(left_val) && is_val<value_string>(right_val)))) {
+         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
+         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
+         auto res = mk_val<value_string>();
+         if (repeat <= 0) {
+             return res;
+         }
++        // Hardened (F3): pre-check the total size against a 1 MiB output
++        // budget before appending anything. __int128 so repeat*size
++        // cannot overflow.
++        constexpr size_t kMaxJinjaOutput = 1u << 20;
++        const __int128 total = static_cast<__int128>(str.size()) * repeat;
++        if (total > static_cast<__int128>(kMaxJinjaOutput)) {
++            throw raised_exception("string repetition exceeds the 1 MiB output budget");
++        }
++        res->val_str.reserve(static_cast<size_t>(total));
+         for (int64_t i = 0; i < repeat; ++i) {
+             res->val_str.append(str);
+         }
+         return res;
+     }

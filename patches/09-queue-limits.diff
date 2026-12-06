@@ -1,0 +1,44 @@
+# Patch 09 — CLI F4: bound the server task queues
+# File: tools/server/server-queue.cpp (post() lines 28-45 and defer(),
+# verified)
+# Problem: queue_tasks and queue_tasks_deferred grew without bound; a
+# client could enqueue tasks faster than they were processed and exhaust
+# memory, and deferred tasks never expired.
+# Fix: cap both queues (1024 tasks / 256 deferred); post() returns -1
+# when full so the HTTP layer can answer 429; defer() drops the oldest
+# deferred task with a warning when full. Callers must treat -1 as
+# "queue full" (429 Too Many Requests). Deferred-task TTL enforcement
+# (drop tasks older than the configured TTL on dequeue) is specified in
+# HARDENING.md; the dequeue site was not verified line-by-line, so no
+# hunk for it is included here.
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -28,6 +28,13 @@
+ int server_queue::post(server_task && task, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     GGML_ASSERT(task.id != -1);
++    // Hardened (F4): bound the queue. -1 signals "full" to the caller,
++    // which must translate it into HTTP 429 instead of queueing forever.
++    constexpr size_t kMaxQueueTasks = 1024;
++    if (queue_tasks.size() >= kMaxQueueTasks) {
++        QUE_WRN("task queue full (%zu tasks), rejecting task id = %d\n", queue_tasks.size(), task.id);
++        return -1;
++    }
+     // if this is cancel task make sure to clean up pending tasks
+     if (task.type == SERVER_TASK_TYPE_CANCEL) {
+         cleanup_pending_task(task.id_target);
+@@ -76,7 +83,14 @@
+ void server_queue::defer(server_task && task) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     QUE_DBG("defer task, id = %d\n", task.id);
++    // Hardened (F4): bound the deferred queue too; drop the oldest
++    // deferred task rather than growing without limit.
++    constexpr size_t kMaxDeferredTasks = 256;
++    if (queue_tasks_deferred.size() >= kMaxDeferredTasks) {
++        QUE_WRN("deferred queue full, dropping oldest deferred task\n");
++        queue_tasks_deferred.pop_front();
++    }
+     queue_tasks_deferred.push_back(std::move(task));
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+ }

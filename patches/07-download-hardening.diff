@@ -1,0 +1,45 @@
+# Patch 07 — Download M1/M6/H3 (C++ side): safe integer parsing, regex
+# escaping, Docker tag validation
+# Files: common/download.cpp (extract_quant_bits line 609, tag regex line
+# 782, Docker parse verified), common/http.h (port stoi line 90, verified)
+# Problem: std::stoi() on remote-controlled strings throws
+# std::invalid_argument / std::out_of_range uncaught; a tag string was
+# interpolated into a std::regex unescaped; a Docker repo:tag was used
+# verbatim to build registry URLs and a local filename.
+# Fix: from_chars + clamp (see llama_hardening.hpp safe_stoi); escape
+# regex metacharacters in tags; validate repo/tag against a strict
+# character class before use.
+# NOT in this diff (specified in HARDENING.md/PATCHES.md, insertion
+# context not verified line-by-line): streaming SHA-256 verification of
+# blobs (H3), max_size/timeout on common_remote_get_content (H4),
+# O_EXCL|O_NOFOLLOW on the .partial file (M2), canonicalised HF-cache
+# paths (M3), Content-Length/hash re-validation of stale cache (M4),
+# SSRF allowlist/private-IP block (M7). The Python reference for H3/H4/
+# M4/M5/M7 is python/llama_hardening/download_safe.py (tested).
+--- a/common/download.cpp
++++ b/common/download.cpp
+@@ -609,2 +609,4 @@
+-    return std::stoi(split.tag.substr(pos));
++    // Hardened (M1): from_chars never throws; clamp on overflow.
++    // See llama_hardening.hpp::safe_stoi.
++    return llama_hardening::safe_stoi(split.tag.substr(pos));
+ }
+@@ -782,2 +784,4 @@
+-        std::regex pattern("(^|[-./])" + t + "[.-]", std::regex::icase);
++        // Hardened (M1): escape the tag before interpolating it into a
++        // regex — an unescaped tag is a regex-injection / ReDoS vector.
++        std::regex pattern("(^|[-./])" + common_regex_escape(t) + "[.-]", std::regex::icase);
+         for (const auto & f : files) {
+--- a/common/http.h
++++ b/common/http.h
+@@ -90,2 +90,9 @@
+-        parts.port = std::stoi(port_str);
++        // Hardened (M1): std::stoi throws on garbage/overflow and does
++        // not range-check the port. from_chars + explicit 1..65535 check.
++        int port = 0;
++        const auto res = std::from_chars(port_str.data(), port_str.data() + port_str.size(), port);
++        if (res.ec != std::errc() || res.ptr != port_str.data() + port_str.size() || port < 1 || port > 65535) {
++            throw std::runtime_error("invalid port in URL: " + port_str);
++        }
++        parts.port = port;
+     } else if (parts.scheme == "http") {

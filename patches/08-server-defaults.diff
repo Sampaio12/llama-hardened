@@ -1,0 +1,47 @@
+# Patch 08 — Server H1/H3: safe CORS defaults, no connect-code leak
+# Files: common/common.h (CORS defaults lines 679-682, verified),
+# tools/server/server-http.cpp (origin echo lines 440-442, verified),
+# tools/server/server-context.cpp (connect_code lines 5697-5698, verified)
+# Problem: defaults were cors_origins "*" with cors_credentials true, so
+# the server echoed any Origin back with credentials; and GET /props
+# returned the llama-connect tunnel share code to anyone who asked.
+# Fix: default cors_origins "localhost", cors_credentials false; never
+# echo an Origin unless it is on an explicit allowlist; never return
+# connect_code in /props (or logs).
+# NOT in this diff (specified in HARDENING.md/PATCHES.md): refuse
+# non-loopback binds without --api-key, require --api-key for /tools even
+# on loopback, jail tools_io to --tools-root, API-key/admin scope + disk
+# quota + concurrency cap on POST /models, TLS both-or-neither + HSTS,
+# constant-time scoped-key comparison (reference:
+# llama_hardening.hpp::constant_time_equal).
+--- a/common/common.h
++++ b/common/common.h
+@@ -678,6 +678,6 @@
+     // server CORS params
+-    std::string cors_origins = "*";
++    std::string cors_origins = "localhost";
+     std::string cors_methods = "GET, POST, DELETE, OPTIONS";
+     std::string cors_headers = "*";
+-    bool cors_credentials = true;
++    bool cors_credentials = false;
+     bool cors_origins_explicit = false; // for --agent option
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -440,4 +440,7 @@
+         if (params.cors_origins == "*") {
+             // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
+-            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
++            // Hardened (H1): never echo an arbitrary Origin. "*" plus
++            // credentials is removed at the default level (see common.h);
++            // an explicit "*" origin now behaves as no-credentials "*".
++            res.set_header("Access-Control-Allow-Origin", "*");
+         } else if (params.cors_origins == "localhost") {
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5697,4 +5697,3 @@
+-    if (!params.server_connect_code.empty()) {
+-        props["connect_code"] = params.server_connect_code;
+-    }
++    // Hardened (H3): the llama-connect share code is a secret. It must
++    // never be returned by /props (or written to logs).
+     if (!meta.tts_voices.empty()) {

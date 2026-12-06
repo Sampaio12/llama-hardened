@@ -1,0 +1,31 @@
+# Patch 05 — GGUF M5: llama_io_read_i::read_string must check length first
+# File: src/llama-io.cpp (verified lines 12-19, whole function)
+# Problem: read_string() read an untrusted uint32 length and immediately
+# allocated std::vector<char>(str_size) — up to 4 GiB from a corrupt or
+# malicious file — before reading anything.
+# Fix: the reader must know how many bytes remain (the llama_io_read_i
+# interface needs a remaining()/size hint plumbed through; the check below
+# is the exact gate) and refuse lengths over the remaining bytes or over
+# a 1 MiB cap before allocating.
+# Reference logic: cpp/include/llama_hardening.hpp (safe_read_string_len),
+# tested in cpp/tests/test_hardening.cpp.
+--- a/src/llama-io.cpp
++++ b/src/llama-io.cpp
+@@ -12,9 +12,16 @@
+ void llama_io_read_i::read_string(std::string & str) {
+     uint32_t str_size;
+     read(&str_size, sizeof(str_size));
+ 
+-    std::vector<char> buf(str_size);
++    // Hardened (M5): never allocate from an untrusted length. The caller
++    // must supply remaining() (bytes left in the stream); lengths above
++    // it — or above the 1 MiB cap — are a corrupt-file error.
++    constexpr uint32_t kMaxReadString = 1u << 20;
++    if (str_size > kMaxReadString || (size_t) str_size > remaining()) {
++        throw std::runtime_error("read_string: declared length " + std::to_string(str_size) + " exceeds remaining bytes / 1 MiB cap");
++    }
++    std::vector<char> buf(str_size);
+     read(buf.data(), str_size);
+ 
+     str.assign(buf.data(), str_size);
+ }

@@ -1,0 +1,32 @@
+# Patch 10 — GGUF M2/M4: mmap size check + no silent zero-fill on truncation
+# File: src/llama-mmap.cpp (mmap call line 721, O_DIRECT short-read
+# zero-fill lines 529-532, both verified)
+# Problem: mmap() was issued on file->size() without re-stat()ing the
+# file, so a file truncated between open and mmap could SIGBUS; and the
+# O_DIRECT read path silently memset() the tail of a truncated file to
+# zero and returned success, so a corrupt model loaded as if it were
+# fine.
+# Fix: fstat() before mmap and fail on a size mismatch; throw on a short
+# read instead of zero-filling.
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -526,8 +526,7 @@
+                 if (ret == 0) {
+                     off_t pos = lseek(fd, 0, SEEK_CUR);
+                     if (pos != -1 && (size_t) pos == size) {
+-                        std::memset(reinterpret_cast<char *>(ptr) + bytes_read, 0, len - bytes_read);
+-                        return;
++                        throw std::runtime_error("unexpectedly reached end of file (truncated file, refusing to zero-fill)");
+                     }
+                     throw std::runtime_error("unexpectedly reached end of file");
+                 }
+@@ -721,2 +720,9 @@
++        // Hardened (M2): re-stat the file immediately before mmap. If
++        // it shrank (or grew) since open, fail instead of mapping a
++        // size the file no longer has (SIGBUS on access past EOF).
++        struct stat st {};
++        if (::fstat(fd, &st) != 0 || (size_t) st.st_size != file->size()) {
++            throw std::runtime_error(format("mmap aborted: file size changed (expected %zu, got %lld)", file->size(), (long long) (st.st_size)));
++        }
+         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
+         if (addr == MAP_FAILED) {

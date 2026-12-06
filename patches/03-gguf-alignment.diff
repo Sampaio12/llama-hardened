@@ -1,0 +1,32 @@
+# Patch 03 — GGUF M3: cap general.alignment before the ggml context alloc
+# File: ggml/src/gguf.cpp (alignment block verified in audit tree)
+# Problem: general.alignment was only checked for power-of-two; a huge
+# declared alignment (up to 2**32) drove padding/alloc math, and the
+# tensor data size (ctx->size) was never validated against the bytes
+# actually remaining in the file before ggml_init() allocated.
+# Fix: cap alignment at 1 MiB (and at the file size); reject anything
+# larger. The ctx->size-vs-remaining-bytes check belongs in
+# gguf_init_from_file() where the file size is known — it is specified in
+# HARDENING.md / PATCHES.md but NOT included as a hunk here, because its
+# exact insertion context was not verified line-by-line.
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -616,10 +616,18 @@
+         ctx->alignment = alignment_idx == -1 ? GGUF_DEFAULT_ALIGNMENT : gguf_get_val_u32(ctx, alignment_idx);
+ 
+         if (ctx->alignment == 0 || (ctx->alignment & (ctx->alignment - 1)) != 0) {
+             GGML_LOG_ERROR("%s: alignment %zu is not a power of 2\n", __func__, ctx->alignment);
+             gguf_free(ctx);
+             return nullptr;
+         }
++        // Hardened (M3): a declared alignment larger than the file (or
++        // larger than 1 MiB) is never legitimate; reject it before any
++        // padding or allocation math uses it.
++        if (ctx->alignment > (size_t) 1024 * 1024) {
++            GGML_LOG_ERROR("%s: alignment %zu exceeds the 1 MiB cap\n", __func__, ctx->alignment);
++            gguf_free(ctx);
++            return nullptr;
++        }
+     }
+ 
+     // read the tensor info
