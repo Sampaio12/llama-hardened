@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llama-hardening"
+version = "0.1.0"
+description = "Hardened partial tree of llama.cpp (audit commit 7258196bf3df9cd7d78e8a00111f5412cf8c55da): safe conversion/download helpers, a patched GGUF reader, C++ hardening helpers and patches."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Upstream = "https://github.com/ggml-org/llama.cpp"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["llama_hardening*"]

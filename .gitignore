@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# C++ build artefacts
+*.o
+*.a
+test_hardening
+/build/
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# Test / scratch output
+/tmp/
+.pytest_cache/
