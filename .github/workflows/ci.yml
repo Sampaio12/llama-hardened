@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Prepare test environment
+        run: python -m pip install numpy && python -m compileall -q .
+      - name: Run tests
+        run: python -m unittest discover -s tests -v && g++ -std=c++17 -Wall -Wextra -Werror -Icpp/include cpp/tests/test_hardening.cpp -o /tmp/test_hardening && /tmp/test_hardening
