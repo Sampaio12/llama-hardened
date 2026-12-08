@@ -332,6 +332,8 @@ class TestDownloadVerify(unittest.TestCase):
         self.assertFalse(is_allowed_url("https://127.0.0.1/model.gguf"))
         self.assertFalse(is_allowed_url("https://169.254.169.254/x"))
         self.assertFalse(is_allowed_url("https://[::ffff:127.0.0.1]/model.gguf"))
+        self.assertFalse(is_allowed_url("https://198.18.0.1/model.gguf"))
+        self.assertFalse(is_allowed_url("https://huggingface.co:8443/model.gguf"))
         self.assertFalse(is_allowed_url("https://user:pass@huggingface.co/model.gguf"))
         self.assertFalse(
             is_allowed_url("https://evil.example/m.gguf",
@@ -353,6 +355,32 @@ class TestDownloadVerify(unittest.TestCase):
             with self.subTest(max_size=max_size, timeout=timeout):
                 with self.assertRaises(ValueError):
                     _validate_limits(max_size, timeout, MAX_MANIFEST_SIZE)
+
+    def test_bounded_fetch_enforces_streamed_body_cap(self):
+        from unittest.mock import patch
+        from llama_hardening.download_safe import download_bytes_bounded
+
+        class FakeResponse:
+            headers = {}
+            def __init__(self):
+                self.done = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                if self.done:
+                    return b""
+                self.done = True
+                return b"12345"
+
+        with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+             patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+            with self.assertRaises(ValueError):
+                download_bytes_bounded("https://example.com/data", max_size=4)
+        with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+             patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+            self.assertEqual(download_bytes_bounded("https://example.com/data", max_size=5), b"12345")
 
     def test_verified_download_writes_only_after_hash_match(self):
         from unittest.mock import patch
