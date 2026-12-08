@@ -56,17 +56,19 @@ Rules:
   expected digest raises instead of passing.
 - **H4:** every remote fetch gets a size cap and a timeout. Caps:
   token 1 MiB, manifest 16 MiB, blob 64 GiB sanity cap.
-- **M2:** partial files are created exclusively (`"xb"`), a symlinked
-  `.partial` or destination is refused/replaced, never followed.
+- **M2:** downloads use a unique same-directory temporary file created
+  with restrictive permissions, stream to disk, fsync, verify the hash,
+  then atomically replace the destination. A symlink destination is
+  rejected; failed downloads remove only their own temporary file.
 - **M4:** a cached file is only reused if `verify_file_digest()` passes.
   A missing ETag / failed HEAD is never a reason to trust stale bytes.
-- **M7:** default policy is HTTPS-only with an explicit block-list of
-  loopback, RFC1918, link-local (incl. cloud metadata `169.254.169.254`),
-  CGNAT, multicast, reserved and unspecified addresses. The block-list
-  is explicit rather than `ip.is_private`, because sandboxed resolvers
-  answer public names with `198.18.0.0/15` (benchmarking range), which
-  `is_private` flags. DNS rebinding (resolve-then-check TOCTOU) is a
-  known residual: production use should pin the resolved IP.
+- **M7:** default policy is HTTPS-only; URL credentials and non-standard
+  ports are rejected. Every redirect is revalidated against the host
+  allowlist and private/reserved-IP policy, including IPv4-mapped IPv6.
+  DNS rebinding (resolve-then-check TOCTOU) remains a known residual:
+  production use should pin the resolved IP or enforce outbound egress
+  filtering. The helper deliberately blocks non-global benchmark and
+  documentation ranges rather than treating them as public.
 
 CLI (no install needed):
 
@@ -84,10 +86,9 @@ Drop-in replacement for upstream `gguf-py/gguf/gguf_reader.py` at the
 audited commit. Changes, all marked `HARDENED` in the file:
 
 - **H1:** `_get()` bounds-checks every read against the mapped file
-  size and raises `ValueError` on truncation (negative offset/count,
-  offset past EOF, read past EOF). This is the fix that makes the
-  pre-existing 1 GiB string/array caps safe: a truncated file can no
-  longer hand a short view to a caller that trusts a declared length.
+  size and raises `ValueError` on truncation. Resource caps now limit
+  strings to 1 MiB, arrays to 1,000,000 elements, tensors to 1,000,000,
+  and metadata fields to 100,000 before large loops or allocations.
 - **H2:** `_build_tensors()` rejects zero/negative dims, requires
   `n_elems > 0`, requires quantized element counts to be whole blocks,
   and requires the tensor data offset to lie inside the data section
@@ -107,7 +108,7 @@ upstream files.
 | Helper | Finding | Behaviour |
 |---|---|---|
 | `safe_stoi(text, fallback)` | M1 | `from_chars`, never throws, clamps on overflow, rejects trailing garbage. |
-| `build_repetition(item, min, max, sep)` | F1 | Iterative; unbounded+separator → one `item (sep item)*` group; min/max clamped to 1,000,000. |
+| `build_repetition(item, min, max, sep)` | F1 | Iterative; explicit `kUnboundedItems` sentinel; correct zero-to-N optional tails; 1 MiB grammar output cap. |
 | `safe_range_count(start, stop, step)` | F2 | `__int128` count, -1 when invalid or over 100,000 elements. |
 | `repeat_string_checked(str, n, out)` | F3 | Pre-checks `n*size` against a 1 MiB budget; leaves `out` untouched on refusal. |
 | `constant_time_equal(a, b)` | M5 | No early exit on mismatch. |
