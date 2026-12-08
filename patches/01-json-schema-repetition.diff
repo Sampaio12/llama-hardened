@@ -12,7 +12,7 @@
 # replacement body is the (shortened) reference implementation.
 --- a/common/json-schema-to-grammar.cpp
 +++ b/common/json-schema-to-grammar.cpp
-@@ -16,32 +16,88 @@
+@@ -16,33 +16,89 @@
  using json = common_json;
  
 -static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
@@ -129,4 +129,5 @@
 +    }
 +    return result;
 +}
+ 
  static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
