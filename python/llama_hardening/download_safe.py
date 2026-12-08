@@ -1,139 +1,97 @@
-"""Safe download helpers (audit: conversion/download H3, H4, M4, M5, M7).
+"""Bounded, digest-verified HTTPS download helpers.
 
-Upstream problems fixed here:
-
-* H3 - downloaded blobs were never hash-verified (common/download.cpp,
-  hf-cache.cpp). download_file_verified() streams the body through
-  SHA-256 and compares it to the expected HF oid or OCI digest
-  (sha256:<64 hex>) before the file is trusted; on mismatch the partial
-  file is deleted and ValueError is raised.
-* H4 - common_remote_get_content was unbounded (download.cpp:942,1006).
-  download_bytes_bounded() caps the response (default 1 MiB for tokens,
-  16 MiB for manifests) and applies a 30 s timeout.
-* M4 - a stale cached file was trusted when HEAD failed or no ETag was
-  present (download.cpp:385-400). This helper never trusts a cache entry
-  without a hash: callers must pass expected_sha256 and re-verify with
-  sha256_file() before use.
-* M5 - convert_hf_to_gguf_update.py downloaded unbounded, with no
-  timeout and no hash. Same fix as H3/H4: stream, timeout 30 s,
-  SHA-256 vs the checksum from the source.
-* M7 - no SSRF / private-IP controls on model URLs. is_allowed_url()
-  implements the opt-in policy: HTTPS only by default, an optional
-  allowlist of hosts, and a private/reserved-IP block (loopback, RFC1918,
-  link-local, metadata 169.254.0.0/16). http:// is rejected unless
-  explicitly allowed.
-
-Only the standard library is used (urllib). No credentials are read,
-stored, or sent by this module.
+These helpers reject private/reserved destinations, credentials in URLs,
+untrusted redirects, oversized responses, and unverified file contents.
+DNS rebinding remains a residual risk for hostname-based URLs; callers that
+need a strict network boundary should additionally use an egress firewall
+or a pinned-IP transport.
 """
-
 from __future__ import annotations
 
 import hashlib
 import hmac
 import ipaddress
+import math
+import os
 import re
 import socket
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 DEFAULT_TIMEOUT_S = 30
-MAX_TOKEN_SIZE = 1 * 1024 * 1024        # 1 MiB  (H4: token responses)
-MAX_MANIFEST_SIZE = 16 * 1024 * 1024    # 16 MiB (H4: manifest responses)
-MAX_BLOB_SIZE = 64 * 1024 * 1024 * 1024  # 64 GiB sanity cap for model blobs
-
-_CHUNK = 1024 * 1024  # 1 MiB streaming chunks
+MAX_TOKEN_SIZE = 1 * 1024 * 1024
+MAX_MANIFEST_SIZE = 16 * 1024 * 1024
+MAX_BLOB_SIZE = 64 * 1024 * 1024 * 1024
+MAX_TIMEOUT_S = 300
+_CHUNK = 1024 * 1024
 _DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 
 
 def sha256_hex(data: bytes) -> str:
-    """SHA-256 hex digest of data."""
     return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: str | Path) -> str:
-    """Streaming SHA-256 hex digest of a file (never loads it whole)."""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(_CHUNK):
+    with open(path, "rb") as file:
+        while chunk := file.read(_CHUNK):
             h.update(chunk)
     return h.hexdigest()
 
 
 def normalise_digest(expected: str) -> str:
-    """Accept sha256:<hex> or bare <hex>; return lowercase bare hex.
-
-    Raises ValueError on anything else - a malformed expected digest
-    must never silently pass verification.
-    """
+    if not isinstance(expected, str):
+        raise ValueError("expected digest must be a string")
     expected = expected.strip().lower()
-    m = _DIGEST_RE.match(expected)
-    if m:
-        return m.group(1)
+    match = _DIGEST_RE.fullmatch(expected)
+    if match:
+        return match.group(1)
     if re.fullmatch(r"[0-9a-f]{64}", expected):
         return expected
-    raise ValueError(f"invalid expected SHA-256 digest: {expected!r}")
+    raise ValueError("invalid expected SHA-256 digest")
 
 
 def verify_digest(data: bytes, expected: str) -> bool:
-    """True iff sha256(data) equals the expected digest (constant-time)."""
-    want = normalise_digest(expected)
-    got = sha256_hex(data)
-    return hmac.compare_digest(got, want)
+    return hmac.compare_digest(sha256_hex(data), normalise_digest(expected))
 
 
 def verify_file_digest(path: str | Path, expected: str) -> bool:
-    """True iff the file's streaming SHA-256 equals the expected digest."""
     return hmac.compare_digest(sha256_file(path), normalise_digest(expected))
 
 
-def _host_is_private_ip(host: str) -> bool:
-    """True if host resolves to (or literally is) a non-public IP.
-
-    Blocked explicitly (not via ip.is_private, which also flags the
-    198.18.0.0/15 benchmarking range that sandboxed resolvers use as a
-    stand-in for public addresses): loopback, RFC1918, link-local
-    (incl. cloud metadata 169.254.169.254), CGNAT 100.64/10,
-    unspecified, multicast and reserved addresses. DNS resolution
-    failure is treated as *not* private here; the caller still needs
-    the allowlist check, and a failed resolve fails the download
-    anyway. Note: resolve-then-check has a TOCTOU gap (DNS rebinding);
-    production use should pin the resolved IP.
-    """
-    blocked = (
-        ipaddress.ip_network("127.0.0.0/8"),
-        ipaddress.ip_network("10.0.0.0/8"),
-        ipaddress.ip_network("172.16.0.0/12"),
-        ipaddress.ip_network("192.168.0.0/16"),
-        ipaddress.ip_network("169.254.0.0/16"),
-        ipaddress.ip_network("100.64.0.0/10"),
-        ipaddress.ip_network("0.0.0.0/8"),
-        ipaddress.ip_network("224.0.0.0/4"),
-        ipaddress.ip_network("240.0.0.0/4"),
-        ipaddress.ip_network("::1/128"),
-        ipaddress.ip_network("fc00::/7"),
-        ipaddress.ip_network("fe80::/10"),
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_blocked_ip(ip.ipv4_mapped)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
     )
 
-    def _blocked(ip_str: str) -> bool:
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            return False
-        return any(ip in net for net in blocked)
 
+def _host_is_private_ip(host: str) -> bool:
+    """Return true if a literal or any DNS answer is non-public."""
     try:
-        ipaddress.ip_address(host)
-        return _blocked(host)
+        return _is_blocked_ip(ipaddress.ip_address(host))
     except ValueError:
         pass
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
         return False
-    return any(_blocked(info[4][0]) for info in infos)
+    for info in infos:
+        try:
+            if _is_blocked_ip(ipaddress.ip_address(info[4][0])):
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def is_allowed_url(
@@ -143,28 +101,50 @@ def is_allowed_url(
     allowed_hosts: frozenset[str] | set[str] | None = None,
     block_private_ips: bool = True,
 ) -> bool:
-    """SSRF policy check for a model URL (audit M7).
-
-    Default policy: https only, no private/reserved destination IPs.
-    If allowed_hosts is given, the host must be in it (opt-in allowlist).
-    http is rejected unless allow_http=True (local registries only).
-    """
     try:
         parts = urllib.parse.urlparse(url)
-    except ValueError:
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except (TypeError, ValueError):
         return False
-    if parts.scheme == "http" and not allow_http:
+    if parts.username is not None or parts.password is not None:
         return False
-    if parts.scheme != "https" and not (parts.scheme == "http" and allow_http):
+    if parts.scheme == "http":
+        if not allow_http:
+            return False
+    elif parts.scheme != "https":
         return False
-    host = (parts.hostname or "").lower()
-    if not host:
+    if not host or port not in (None, 80 if parts.scheme == "http" else 443):
         return False
     if allowed_hosts is not None and host not in {h.lower() for h in allowed_hosts}:
         return False
     if block_private_ips and _host_is_private_ip(host):
         return False
     return True
+
+
+def _validate_limits(max_size: int, timeout: float, maximum: int) -> None:
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or not 1 <= max_size <= maximum:
+        raise ValueError(f"max_size must be an integer between 1 and {maximum}")
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 0 < timeout <= MAX_TIMEOUT_S):
+        raise ValueError(f"timeout must be greater than 0 and at most {MAX_TIMEOUT_S} seconds")
+
+
+class _PolicyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts=None):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_allowed_url(newurl, allowed_hosts=self.allowed_hosts):
+            raise ValueError(f"Redirect rejected by download policy: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_urlopen(request, *, timeout: float, allowed_hosts=None):
+    opener = urllib.request.build_opener(_PolicyRedirectHandler(allowed_hosts))
+    return opener.open(request, timeout=timeout)
 
 
 def download_bytes_bounded(
@@ -174,45 +154,32 @@ def download_bytes_bounded(
     timeout: float = DEFAULT_TIMEOUT_S,
     allowed_hosts: frozenset[str] | set[str] | None = None,
 ) -> bytes:
-    """GET url with a size cap and a timeout; return the body.
-
-    Raises ValueError if the URL fails the SSRF policy, if Content-Length
-    already exceeds max_size, or if the body exceeds max_size mid-stream.
-    Raises TimeoutError / URLError on network failure. The body is never
-    held unbounded: bytes are accumulated only up to max_size.
-    """
-    if max_size <= 0:
-        raise ValueError("max_size must be positive")
+    _validate_limits(max_size, timeout, MAX_MANIFEST_SIZE)
     if not is_allowed_url(url, allowed_hosts=allowed_hosts):
         raise ValueError(f"URL rejected by download policy: {url!r}")
-    req = urllib.request.Request(url, headers={"User-Agent": "llama-hardened/0.1"})
+    request = urllib.request.Request(url, headers={"User-Agent": "llama-hardened/0.2"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            length = resp.headers.get("Content-Length")
+        with _safe_urlopen(request, timeout=timeout, allowed_hosts=allowed_hosts) as response:
+            length = response.headers.get("Content-Length")
             if length is not None:
                 try:
-                    if int(length) > max_size:
-                        raise ValueError(
-                            f"Content-Length {length} exceeds cap {max_size}"
-                        )
-                except ValueError as e:
-                    if "exceeds cap" in str(e):
-                        raise
-                    raise ValueError(f"invalid Content-Length: {length!r}") from e
+                    declared = int(length)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("invalid Content-Length header") from exc
+                if declared < 0 or declared > max_size:
+                    raise ValueError(f"Content-Length exceeds cap {max_size}")
             body = bytearray()
             while True:
-                chunk = resp.read(_CHUNK)
+                chunk = response.read(_CHUNK)
                 if not chunk:
                     break
-                body += chunk
-                if len(body) > max_size:
-                    raise ValueError(
-                        f"response body exceeds cap {max_size} bytes"
-                    )
+                if len(chunk) > max_size - len(body):
+                    raise ValueError(f"response body exceeds cap {max_size} bytes")
+                body.extend(chunk)
             return bytes(body)
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, socket.timeout) or "timed out" in str(e.reason):
-            raise TimeoutError(f"download timed out after {timeout}s: {url}") from e
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, socket.timeout) or "timed out" in str(exc.reason):
+            raise TimeoutError(f"download timed out after {timeout}s") from exc
         raise
 
 
@@ -225,61 +192,69 @@ def download_file_verified(
     timeout: float = DEFAULT_TIMEOUT_S,
     allowed_hosts: frozenset[str] | set[str] | None = None,
 ) -> Path:
-    """Download url to dest, streaming SHA-256, verifying before trusting.
-
-    The file is written to ``dest + ".partial"`` first and only renamed
-    into place after the hash matches. On hash mismatch (or any failure)
-    the partial file is removed and ValueError is raised. A pre-existing
-    dest file is never trusted without re-verification: if it exists and
-    its hash matches, it is kept and returned; otherwise it is replaced.
-
-    The partial file is created with O_EXCL-style semantics via
-    Path.open("xb") after removing a stale partial, so a symlinked
-    ``.partial`` path cannot redirect the write (audit M2).
-    """
-    want = normalise_digest(expected_sha256)
+    _validate_limits(max_size, timeout, MAX_BLOB_SIZE)
+    expected = normalise_digest(expected_sha256)
     dest = Path(dest)
     if dest.is_symlink():
         raise ValueError(f"destination must not be a symlink: {dest}")
-    if dest.exists() and verify_file_digest(dest, want):
-        return dest
+    if dest.exists():
+        if not dest.is_file():
+            raise ValueError(f"destination must be a regular file: {dest}")
+        if verify_file_digest(dest, expected):
+            return dest
     if not is_allowed_url(url, allowed_hosts=allowed_hosts):
         raise ValueError(f"URL rejected by download policy: {url!r}")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".partial")
-    if partial.is_symlink() or partial.exists():
-        partial.unlink()
-    h = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": "llama-hardened/0.2"})
+    temp_path = None
+    digest = hashlib.sha256()
     total = 0
-    req = urllib.request.Request(url, headers={"User-Agent": "llama-hardened/0.1"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(
-            partial, "xb"
-        ) as f:
-            length = resp.headers.get("Content-Length")
-            if length is not None and int(length) > max_size:
-                raise ValueError(f"Content-Length {length} exceeds cap {max_size}")
-            while True:
-                chunk = resp.read(_CHUNK)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_size:
-                    raise ValueError(f"download exceeds cap {max_size} bytes")
-                h.update(chunk)
-                f.write(chunk)
-    except BaseException:
-        try:
-            partial.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with _safe_urlopen(request, timeout=timeout, allowed_hosts=allowed_hosts) as response:
+            length = response.headers.get("Content-Length")
+            if length is not None:
+                try:
+                    declared = int(length)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("invalid Content-Length header") from exc
+                if declared < 0 or declared > max_size:
+                    raise ValueError(f"Content-Length exceeds cap {max_size}")
+
+            fd, temp_name = tempfile.mkstemp(
+                prefix=dest.name + ".", suffix=".partial", dir=dest.parent
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "wb") as output:
+                while True:
+                    chunk = response.read(_CHUNK)
+                    if not chunk:
+                        break
+                    if len(chunk) > max_size - total:
+                        raise ValueError(f"download exceeds cap {max_size} bytes")
+                    total += len(chunk)
+                    digest.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+
+        actual = digest.hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(
+                f"SHA-256 mismatch: expected {expected}, got {actual}; file discarded"
+            )
+        if dest.is_symlink():
+            raise ValueError(f"destination became a symlink during download: {dest}")
+        os.replace(temp_path, dest)
+        temp_path = None
+        return dest
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, socket.timeout) or "timed out" in str(exc.reason):
+            raise TimeoutError(f"download timed out after {timeout}s") from exc
         raise
-    if not hmac.compare_digest(h.hexdigest(), want):
-        partial.unlink(missing_ok=True)
-        raise ValueError(
-            f"SHA-256 mismatch for {url}: expected {want}, "
-            f"got {h.hexdigest()} - file discarded, not trusted"
-        )
-    partial.replace(dest)
-    return dest
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
