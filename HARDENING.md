@@ -95,7 +95,7 @@ audited commit. Changes, all marked `HARDENED` in the file:
   and be aligned.
 
 The reader retains the upstream API, but also applies conservative
-resource caps: strings and arrays at 1,000,000 units, tensors at 1,000,000,
+resource caps: strings at 1 MiB, arrays and tensors at 1,000,000,
 and metadata fields at 100,000. The file still needs the rest of
 `gguf-py` (`gguf.constants`, `gguf.quants`) to import; the test suite
 loads it with stubs carrying the upstream type/constant values.
