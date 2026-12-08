@@ -49,7 +49,7 @@ Evidência completa (arquivo:linha para cada achado): [AUDIT.md](AUDIT.md).
 
 | Caminho | O que é |
 |---|---|
-| `patched/gguf-py/gguf/gguf_reader.py` | O único arquivo upstream copiado, com as correções GGUF H1/H2. Substituto direto (drop-in) numa árvore `gguf-py`. |
+| `patched/gguf-py/gguf/gguf_reader.py` | O único arquivo upstream copiado, com verificações GGUF H1/H2 e limites de recursos H3. Substituto direto (drop-in) numa árvore `gguf-py`. |
 | `python/llama_hardening/` | Auxiliares Python só-stdlib: validação de weight-map, scanner de `trust_remote_code`, downloads limitados e com verificação SHA-256, política anti-SSRF. |
 | `cpp/include/llama_hardening.hpp` | Auxiliares C++ header-only: `safe_stoi`, `build_repetition` iterativo, tetos de range/repetição do Jinja, comparação de chave em tempo constante, `safe_read_string_len`. |
 | `cpp/tests/test_hardening.cpp` | Programa de testes dos auxiliares C++. |
