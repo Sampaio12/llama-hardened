@@ -134,7 +134,7 @@ inline std::string build_repetition(const std::string & item_rule,
     std::string result;
     append_checked(result, item_rule);
     if (min_items == 0 && !unbounded && max_items == 1) {
-        result += "?";
+        append_checked(result, "?");
         return result;
     }
 
