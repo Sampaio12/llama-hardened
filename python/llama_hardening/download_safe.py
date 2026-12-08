@@ -65,10 +65,6 @@ def verify_file_digest(path: str | Path, expected: str) -> bool:
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_blocked_ip(ip.ipv4_mapped)
-    # Some sandbox DNS resolvers map public test hosts into RFC 2544's
-    # benchmarking range. Keep that explicit exception for offline tests.
-    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("198.18.0.0/15"):
-        return False
     return (
         ip.is_private
         or ip.is_loopback
