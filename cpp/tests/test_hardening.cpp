@@ -90,6 +90,13 @@ int main() {
             threw = true;
         }
         CHECK(threw);
+        threw = false;
+        try {
+            build_repetition(std::string(kMaxGrammarSize, 'x'), 0, 1);
+        } catch (const std::length_error &) {
+            threw = true;
+        }
+        CHECK(threw);
     }
 
     // --- Server M5: constant_time_equal ---
