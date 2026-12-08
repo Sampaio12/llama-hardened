@@ -44,7 +44,7 @@ Full evidence (file:line for every finding): [AUDIT.md](AUDIT.md).
 
 | Path | What it is |
 |---|---|
-| `patched/gguf-py/gguf/gguf_reader.py` | The one copied upstream file, with the GGUF H1/H2 bounds-check fixes applied. Drop-in replacement in a `gguf-py` tree. |
+| `patched/gguf-py/gguf/gguf_reader.py` | The one copied upstream file, with GGUF H1/H2 checks and H3 resource caps applied. Drop-in replacement in a `gguf-py` tree. |
 | `python/llama_hardening/` | Stdlib-only Python helpers: weight-map validation, `trust_remote_code` scanner, bounded + SHA-256-verified downloads, redirect-aware SSRF policy. |
 | `cpp/include/llama_hardening.hpp` | Header-only C++ helpers: `safe_stoi`, iterative `build_repetition`, Jinja range/repeat caps, constant-time key compare, `safe_read_string_len`. |
 | `cpp/tests/test_hardening.cpp` | Test program for the C++ helpers. |
