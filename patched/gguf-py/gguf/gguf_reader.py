@@ -44,9 +44,11 @@ from gguf.constants import (
     GGUFEndian,
 )
 
-# limits mirroring ggml/src/gguf.cpp (not part of gguf.h)
-GGUF_MAX_STRING_LENGTH  = 1024 * 1024 * 1024
-GGUF_MAX_ARRAY_ELEMENTS = 1024 * 1024 * 1024
+# Conservative parser resource caps for untrusted GGUF metadata.
+GGUF_MAX_STRING_LENGTH  = 1 * 1024 * 1024
+GGUF_MAX_ARRAY_ELEMENTS = 1 * 1024 * 1024
+GGUF_MAX_TENSORS        = 1 * 1024 * 1024
+GGUF_MAX_FIELDS         = 100_000
 
 logger = logging.getLogger(__name__)
 
@@ -183,10 +185,10 @@ class GGUFReader:
         offs += self._push_field(ReaderField(offs, 'GGUF.tensor_count', [temp_counts[:1]], [0], [GGUFValueType.UINT64]))
         offs += self._push_field(ReaderField(offs, 'GGUF.kv_count', [temp_counts[1:]], [0], [GGUFValueType.UINT64]))
         tensor_count, kv_count = temp_counts
-        if tensor_count > GGUF_MAX_ARRAY_ELEMENTS:
-            raise ValueError(f'Tensor count {tensor_count} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
-        if kv_count > GGUF_MAX_ARRAY_ELEMENTS:
-            raise ValueError(f'KV count {kv_count} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+        if tensor_count > GGUF_MAX_TENSORS:
+            raise ValueError(f'Tensor count {tensor_count} exceeds maximum {GGUF_MAX_TENSORS}')
+        if kv_count > GGUF_MAX_FIELDS:
+            raise ValueError(f'KV count {kv_count} exceeds maximum {GGUF_MAX_FIELDS}')
         offs = self._build_fields(offs, kv_count)
 
         # Build Tensor Info Fields
