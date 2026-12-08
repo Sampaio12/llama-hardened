@@ -182,10 +182,9 @@ class TestGGUFReaderBounds(unittest.TestCase):
         # A file whose string length field claims more than remains.
         data = bytearray(_gguf_bytes())
         # kv string length lives at offset 4+4+8+8 = 24 (key len) ... easier:
-        # corrupt the architecture string length (offset 48) to 1e9.
-        # Layout: 4 magic + 4 ver + 8 tcount + 8 kvcount = 24; key len @24,
-        # key (21) @32..53, type @53..57, str len @57..65.
-        struct.pack_into("<Q", data, 57, 10**9)
+        # Layout: header ends at 24; key length at 24; key bytes at 32..51;
+        # type at 52..55; string length at 56..63.
+        struct.pack_into("<Q", data, 56, 10**9)
         with self.assertRaises(ValueError):
             GGUFReader(self._write(bytes(data)))
 
@@ -196,9 +195,9 @@ class TestGGUFReaderBounds(unittest.TestCase):
     def test_array_count_cap_rejected_before_iteration(self):
         data = bytearray(_gguf_bytes())
         # Replace the architecture STRING value with ARRAY(STRING, 1_000_001).
-        struct.pack_into("<I", data, 53, int(GGUFValueType.ARRAY))
-        struct.pack_into("<I", data, 57, int(GGUFValueType.STRING))
-        struct.pack_into("<Q", data, 61, 1_000_001)
+        struct.pack_into("<I", data, 52, int(GGUFValueType.ARRAY))
+        struct.pack_into("<I", data, 56, int(GGUFValueType.STRING))
+        struct.pack_into("<Q", data, 60, 1_000_001)
         with self.assertRaises(ValueError):
             GGUFReader(self._write(bytes(data)))
 
