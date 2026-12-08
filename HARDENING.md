@@ -94,10 +94,11 @@ audited commit. Changes, all marked `HARDENED` in the file:
   and requires the tensor data offset to lie inside the data section
   and be aligned.
 
-Everything else is byte-identical to upstream. The file still needs
-the rest of `gguf-py` (`gguf.constants`, `gguf.quants`) to import;
-the test suite loads it with stubs carrying the exact upstream
-constant values.
+The reader retains the upstream API, but also applies conservative
+resource caps: strings and arrays at 1,000,000 units, tensors at 1,000,000,
+and metadata fields at 100,000. The file still needs the rest of
+`gguf-py` (`gguf.constants`, `gguf.quants`) to import; the test suite
+loads it with stubs carrying the upstream type/constant values.
 
 ## C++ helpers (`cpp/include/llama_hardening.hpp`)
 
