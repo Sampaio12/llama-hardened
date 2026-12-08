@@ -182,16 +182,40 @@ class TestGGUFReaderBounds(unittest.TestCase):
         # A file whose string length field claims more than remains.
         data = bytearray(_gguf_bytes())
         # kv string length lives at offset 4+4+8+8 = 24 (key len) ... easier:
-        # corrupt the architecture string length (offset 48) to 1e9.
-        # Layout: 4 magic + 4 ver + 8 tcount + 8 kvcount = 24; key len @24,
-        # key (21) @32..53, type @53..57, str len @57..65.
-        struct.pack_into("<Q", data, 57, 10**9)
+        # Layout: header ends at 24; key length at 24; key bytes at 32..51;
+        # type at 52..55; string length at 56..63.
+        struct.pack_into("<Q", data, 56, 10**9)
         with self.assertRaises(ValueError):
             GGUFReader(self._write(bytes(data)))
 
     def test_zero_dim_tensor_rejected(self):
         with self.assertRaises(ValueError):
             GGUFReader(self._write(_gguf_bytes(tensor_dims=(0,))))
+
+    def test_array_count_cap_rejected_before_iteration(self):
+        data = bytearray(_gguf_bytes())
+        # Replace the architecture STRING value with ARRAY(STRING, 1_000_001).
+        struct.pack_into("<I", data, 52, int(GGUFValueType.ARRAY))
+        struct.pack_into("<I", data, 56, int(GGUFValueType.STRING))
+        struct.pack_into("<Q", data, 60, 1_000_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(data)))
+
+    def test_tensor_and_metadata_count_caps_rejected(self):
+        tensor_count = bytearray(_gguf_bytes())
+        struct.pack_into("<Q", tensor_count, 8, 1_000_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(tensor_count)))
+
+        metadata_count = bytearray(_gguf_bytes())
+        struct.pack_into("<Q", metadata_count, 16, 100_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(metadata_count)))
+
+    def test_tensor_dimension_product_does_not_wrap(self):
+        huge = (2**64 - 1, 2**64 - 1)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(_gguf_bytes(tensor_dims=huge)))
 
     def test_quantized_non_block_multiple_rejected(self):
         # Q4_0 (block 32) with 4 elements is not a whole number of blocks.
@@ -298,16 +322,120 @@ class TestDownloadVerify(unittest.TestCase):
             download_bytes_bounded("http://example.com/model.gguf")
 
     def test_is_allowed_url(self):
-        self.assertTrue(is_allowed_url("https://huggingface.co/model.gguf"))
+        from unittest.mock import patch
+        with patch("llama_hardening.download_safe._host_is_private_ip", return_value=False):
+            self.assertTrue(is_allowed_url("https://huggingface.co/model.gguf"))
+            self.assertTrue(
+                is_allowed_url("https://huggingface.co/m.gguf",
+                               allowed_hosts={"huggingface.co"}))
         self.assertFalse(is_allowed_url("http://huggingface.co/model.gguf"))
         self.assertFalse(is_allowed_url("https://127.0.0.1/model.gguf"))
         self.assertFalse(is_allowed_url("https://169.254.169.254/x"))
-        self.assertTrue(
-            is_allowed_url("https://huggingface.co/m.gguf",
-                           allowed_hosts={"huggingface.co"}))
+        self.assertFalse(is_allowed_url("https://[::ffff:127.0.0.1]/model.gguf"))
+        self.assertFalse(is_allowed_url("https://198.18.0.1/model.gguf"))
+        self.assertFalse(is_allowed_url("https://huggingface.co:8443/model.gguf"))
+        self.assertFalse(is_allowed_url("https://user:pass@huggingface.co/model.gguf"))
         self.assertFalse(
             is_allowed_url("https://evil.example/m.gguf",
                            allowed_hosts={"huggingface.co"}))
+
+    def test_redirect_policy_rejects_private_and_off_allowlist_hosts(self):
+        import urllib.request
+        from llama_hardening.download_safe import _PolicyRedirectHandler
+        handler = _PolicyRedirectHandler({"huggingface.co"})
+        request = urllib.request.Request("https://huggingface.co/model.gguf")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 302, "Found", {}, "http://127.0.0.1/secret")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 302, "Found", {}, "https://evil.example/model.gguf")
+
+    def test_download_limits_are_bounded(self):
+        from llama_hardening.download_safe import _validate_limits, MAX_MANIFEST_SIZE, MAX_TIMEOUT_S
+        for max_size, timeout in ((0, 30), (MAX_MANIFEST_SIZE + 1, 30), (1024, 0), (1024, MAX_TIMEOUT_S + 1), (True, 30)):
+            with self.subTest(max_size=max_size, timeout=timeout):
+                with self.assertRaises(ValueError):
+                    _validate_limits(max_size, timeout, MAX_MANIFEST_SIZE)
+
+    def test_bounded_fetch_enforces_streamed_body_cap(self):
+        from unittest.mock import patch
+        from llama_hardening.download_safe import download_bytes_bounded
+
+        class FakeResponse:
+            headers = {}
+            def __init__(self):
+                self.done = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                if self.done:
+                    return b""
+                self.done = True
+                return b"12345"
+
+        with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+             patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+            with self.assertRaises(ValueError):
+                download_bytes_bounded("https://example.com/data", max_size=4)
+        with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+             patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+            self.assertEqual(download_bytes_bounded("https://example.com/data", max_size=5), b"12345")
+
+    def test_verified_download_writes_only_after_hash_match(self):
+        from unittest.mock import patch
+        from llama_hardening.download_safe import download_file_verified
+        payload = b"verified model payload"
+
+        class FakeResponse:
+            headers = {"Content-Length": str(len(payload))}
+            def __init__(self):
+                self.done = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                if self.done:
+                    return b""
+                self.done = True
+                return payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.gguf"
+            with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+                 patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+                result = download_file_verified("https://example.com/model.gguf", dest, sha256_hex(payload))
+            self.assertEqual(result.read_bytes(), payload)
+            self.assertFalse(list(Path(tmp).glob("*.partial")))
+
+    def test_verified_download_discards_hash_mismatch(self):
+        from unittest.mock import patch
+        from llama_hardening.download_safe import download_file_verified
+        payload = b"not the expected model"
+
+        class FakeResponse:
+            headers = {"Content-Length": str(len(payload))}
+            def __init__(self):
+                self.done = False
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size):
+                if self.done:
+                    return b""
+                self.done = True
+                return payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.gguf"
+            with patch("llama_hardening.download_safe.is_allowed_url", return_value=True), \
+                 patch("llama_hardening.download_safe._safe_urlopen", return_value=FakeResponse()):
+                with self.assertRaises(ValueError):
+                    download_file_verified("https://example.com/model.gguf", dest, sha256_hex(b"expected"))
+            self.assertFalse(dest.exists())
+            self.assertFalse(list(Path(tmp).glob("*.partial")))
 
 
 class TestReadStringCap(unittest.TestCase):

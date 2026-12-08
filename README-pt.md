@@ -49,7 +49,7 @@ Evidência completa (arquivo:linha para cada achado): [AUDIT.md](AUDIT.md).
 
 | Caminho | O que é |
 |---|---|
-| `patched/gguf-py/gguf/gguf_reader.py` | O único arquivo upstream copiado, com as correções GGUF H1/H2. Substituto direto (drop-in) numa árvore `gguf-py`. |
+| `patched/gguf-py/gguf/gguf_reader.py` | O único arquivo upstream copiado, com verificações GGUF H1/H2 e limites de recursos H3. Substituto direto (drop-in) numa árvore `gguf-py`. |
 | `python/llama_hardening/` | Auxiliares Python só-stdlib: validação de weight-map, scanner de `trust_remote_code`, downloads limitados e com verificação SHA-256, política anti-SSRF. |
 | `cpp/include/llama_hardening.hpp` | Auxiliares C++ header-only: `safe_stoi`, `build_repetition` iterativo, tetos de range/repetição do Jinja, comparação de chave em tempo constante, `safe_read_string_len`. |
 | `cpp/tests/test_hardening.cpp` | Programa de testes dos auxiliares C++. |
@@ -69,7 +69,7 @@ PYTHONPATH=python python3 -m llama_hardening check-weight-map models/mymodel mod
 PYTHONPATH=python python3 -m llama_hardening fetch https://example.com/model.gguf model.gguf sha256:<64-hex>
 
 # Testes
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v  # 33 testes Python
 
 # Testes dos auxiliares C++ (só o header novo é compilado — nunca código upstream)
 g++ -std=c++17 -Wall -Wextra -I cpp/include cpp/tests/test_hardening.cpp -o /tmp/test_hardening

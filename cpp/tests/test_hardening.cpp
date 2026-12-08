@@ -31,26 +31,27 @@ int main() {
 
     // --- F1 (CRITICAL): build_repetition ---
     // No separator, unbounded: closed form, no recursion.
-    CHECK(build_repetition("item", 1, kMaxSchemaItems) == "item+");
-    CHECK(build_repetition("item", 0, kMaxSchemaItems) == "item*");
+    CHECK(build_repetition("item", 1, kUnboundedItems) == "item+");
+    CHECK(build_repetition("item", 0, kUnboundedItems) == "item*");
     CHECK(build_repetition("item", 2, 5) == "item{2,5}");
     CHECK(build_repetition("item", 0, 1) == "item?");
     CHECK(build_repetition("item", 0, 0).empty());
     // Separator + unbounded (the stack-overflow case: typed array schema
     // with no maxItems). Must return without recursing, and must allow
     // 1+ items: "item (\",\" item)*".
-    const std::string unbounded_sep = build_repetition("item", 0, kMaxSchemaItems, "\",\"");
+    const std::string unbounded_sep = build_repetition("item", 0, kUnboundedItems, "\",\"");
     CHECK(unbounded_sep == "(item (\",\" item)*)?");
-    CHECK(build_repetition("item", 1, kMaxSchemaItems, "\",\"") == "item (\",\" item)*");
-    CHECK(build_repetition("item", 2, kMaxSchemaItems, "\",\"") == "item (\",\" item) (\",\" item)*");
+    CHECK(build_repetition("item", 1, kUnboundedItems, "\",\"") == "item (\",\" item)*");
+    CHECK(build_repetition("item", 2, kUnboundedItems, "\",\"") == "item (\",\" item) (\",\" item)*");
     // Separator + bounded: iterative, flat optional tails.
     CHECK(build_repetition("item", 1, 3, "\",\"") ==
-          "item ((\",\" item))? ((\",\" item))?");
+          "item (\",\" item)? (\",\" item)?");
     CHECK(build_repetition("item", 2, 2, "\",\"") == "item (\",\" item)");
-    CHECK(build_repetition("item", 0, 2, "\",\"") == "(item (\",\" item))?");
+    CHECK(build_repetition("item", 0, 2, "\",\"") == "(item (\",\" item)?)?");
     // Caps: absurd min/max are clamped, never expand the grammar.
-    const std::string capped = build_repetition("item", 0, std::numeric_limits<int>::max());
+    const std::string capped = build_repetition("item", 0, kUnboundedItems);
     CHECK(capped == "item*");
+    CHECK(build_repetition("item", 0, std::numeric_limits<int>::max()).size() < 64);
     CHECK(build_repetition("item", 2000000, 3000000).size() < 64);
 
     // --- F2: safe_range_count ---
@@ -63,6 +64,8 @@ int main() {
     CHECK(safe_range_count(0, 100000, 1) == 100000);   // exactly at the cap
     CHECK(safe_range_count(std::numeric_limits<int64_t>::min(),
                            std::numeric_limits<int64_t>::max(), 1) == -1);
+    CHECK(safe_range_count(0, std::numeric_limits<int64_t>::min(),
+                           std::numeric_limits<int64_t>::min()) == 1);
 
     // --- F3: repeat_string_checked ---
     {
@@ -74,7 +77,26 @@ int main() {
         CHECK(out.empty());  // untouched on refusal
         CHECK(repeat_string_checked("x", 0, out));
         CHECK(repeat_string_checked("x", -5, out));
+        CHECK(repeat_string_checked("", std::numeric_limits<int64_t>::max(), out));
         CHECK(out.empty());
+    }
+
+    // Grammar expansion is bounded even for large caller-supplied rules.
+    {
+        bool threw = false;
+        try {
+            build_repetition(std::string(kMaxGrammarSize, 'x'), 1, 2, ",");
+        } catch (const std::length_error &) {
+            threw = true;
+        }
+        CHECK(threw);
+        threw = false;
+        try {
+            build_repetition(std::string(kMaxGrammarSize, 'x'), 0, 1);
+        } catch (const std::length_error &) {
+            threw = true;
+        }
+        CHECK(threw);
     }
 
     // --- Server M5: constant_time_equal ---

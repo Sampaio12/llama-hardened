@@ -9,9 +9,10 @@
 #     mapped file size and raises ValueError on truncation instead of
 #     silently returning a short/empty view (which let a truncated
 #     file drive a ~1e9-iteration array loop in _get_field_parts()).
-#   * H2: _build_tensors() now validates tensor dims (each dim > 0,
-#     n_elems > 0), quantized block divisibility, and that the tensor
-#     data offset is inside the data section and aligned.
+#   * H2: _build_tensors() validates tensor dims, quantized block
+#     divisibility, and data offsets.
+#   * H3: strings, arrays, tensor counts, and metadata fields have
+#     conservative caps to bound CPU and memory use on untrusted files.
 # All other behaviour is unchanged. See ../../AUDIT.md (GGUF H1/H2).
 #
 from __future__ import annotations
@@ -44,9 +45,11 @@ from gguf.constants import (
     GGUFEndian,
 )
 
-# limits mirroring ggml/src/gguf.cpp (not part of gguf.h)
-GGUF_MAX_STRING_LENGTH  = 1024 * 1024 * 1024
-GGUF_MAX_ARRAY_ELEMENTS = 1024 * 1024 * 1024
+# Conservative parser resource caps for untrusted GGUF metadata.
+GGUF_MAX_STRING_LENGTH  = 1 * 1024 * 1024
+GGUF_MAX_ARRAY_ELEMENTS = 1 * 1024 * 1024
+GGUF_MAX_TENSORS        = 1 * 1024 * 1024
+GGUF_MAX_FIELDS         = 100_000
 
 logger = logging.getLogger(__name__)
 
@@ -183,10 +186,10 @@ class GGUFReader:
         offs += self._push_field(ReaderField(offs, 'GGUF.tensor_count', [temp_counts[:1]], [0], [GGUFValueType.UINT64]))
         offs += self._push_field(ReaderField(offs, 'GGUF.kv_count', [temp_counts[1:]], [0], [GGUFValueType.UINT64]))
         tensor_count, kv_count = temp_counts
-        if tensor_count > GGUF_MAX_ARRAY_ELEMENTS:
-            raise ValueError(f'Tensor count {tensor_count} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
-        if kv_count > GGUF_MAX_ARRAY_ELEMENTS:
-            raise ValueError(f'KV count {kv_count} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+        if tensor_count > GGUF_MAX_TENSORS:
+            raise ValueError(f'Tensor count {tensor_count} exceeds maximum {GGUF_MAX_TENSORS}')
+        if kv_count > GGUF_MAX_FIELDS:
+            raise ValueError(f'KV count {kv_count} exceeds maximum {GGUF_MAX_FIELDS}')
         offs = self._build_fields(offs, kv_count)
 
         # Build Tensor Info Fields

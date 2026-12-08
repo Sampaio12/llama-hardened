@@ -12,7 +12,7 @@
 # replacement body is the (shortened) reference implementation.
 --- a/common/json-schema-to-grammar.cpp
 +++ b/common/json-schema-to-grammar.cpp
-@@ -18,33 +18,66 @@
+@@ -16,33 +16,89 @@
  using json = common_json;
  
 -static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
@@ -44,65 +44,88 @@
 -    }
 -    return result;
 -}
-+// Hardened build_repetition: iterative, no recursion. Caps min/maxItems at
-+// kMaxSchemaItems (1,000,000); an unbounded max with a separator is a
-+// single "item (sep item)*" group instead of one recursive call per item.
-+// See llama_hardening.hpp for the full reference implementation.
++// Hardened build_repetition: iterative, bounded grammar generation.
 +static constexpr int64_t kMaxSchemaItems = 1000000;
++static constexpr size_t kMaxGrammarSize = 1u << 20;
 +static std::string build_repetition(const std::string & item_rule, int64_t min_items, int64_t max_items, const std::string & separator_rule = "") {
++    const bool unbounded = max_items == std::numeric_limits<int>::max();
 +    min_items = std::clamp<int64_t>(min_items, 0, kMaxSchemaItems);
-+    max_items = std::clamp<int64_t>(max_items, 0, kMaxSchemaItems);
-+    if (min_items > max_items) {
-+        max_items = min_items;
++    if (!unbounded) {
++        max_items = std::clamp<int64_t>(max_items, 0, kMaxSchemaItems);
++        if (min_items > max_items) max_items = min_items;
 +    }
-+    const bool has_max = max_items != kMaxSchemaItems;
-+    if (max_items == 0) {
-+        return "";
-+    }
-+    if (min_items == 0 && max_items == 1) {
-+        return item_rule + "?";
++    auto append = [](std::string & out, const std::string & part) {
++        if (out.size() > kMaxGrammarSize || part.size() > kMaxGrammarSize - out.size())
++            throw std::length_error("JSON grammar exceeds 1 MiB limit");
++        out.append(part);
++    };
++    if (max_items == 0) return "";
++    std::string result;
++    append(result, item_rule);
++    if (min_items == 0 && !unbounded && max_items == 1) {
++        append(result, "?");
++        return result;
 +    }
 +    if (separator_rule.empty()) {
-+        if (min_items == 1 && !has_max) {
-+            return item_rule + "+";
-+        }
-+        if (min_items == 0 && !has_max) {
-+            return item_rule + "*";
-+        }
-+        return item_rule + "{" + std::to_string(min_items) + "," + (has_max ? std::to_string(max_items) : "") + "}";
-+    }
-+    const std::string tail = "(" + separator_rule + " " + item_rule + ")";
-+    if (!has_max) {
-+        std::string result = item_rule + " " + tail + "*";
-+        if (min_items == 0) {
-+            return "(" + result + ")?";
-+        }
-+        if (min_items > 1) {
-+            std::string r = item_rule;
-+            for (int64_t i = 1; i < min_items; ++i) {
-+                r += " " + tail;
-+            }
-+            return r + " " + tail + "*";
++        if (unbounded && min_items == 1) append(result, "+");
++        else if (unbounded && min_items == 0) append(result, "*");
++        else {
++            append(result, "{" + std::to_string(min_items) + ",");
++            if (!unbounded) append(result, std::to_string(max_items));
++            append(result, "}");
 +        }
 +        return result;
 +    }
-+    std::string result = item_rule;
-+    for (int64_t i = 1; i < max_items; ++i) {
-+        result += " " + tail;
++    std::string tail;
++    append(tail, "(");
++    append(tail, separator_rule);
++    append(tail, " ");
++    append(tail, item_rule);
++    append(tail, ")");
++    if (unbounded) {
++        if (min_items == 0) {
++            std::string inner;
++            append(inner, item_rule);
++            append(inner, " ");
++            append(inner, tail);
++            append(inner, "*");
++            result.clear();
++            append(result, "(");
++            append(result, inner);
++            append(result, ")?");
++            return result;
++        }
++        for (int64_t i = 1; i < min_items; ++i) {
++            append(result, " ");
++            append(result, tail);
++        }
++        append(result, " ");
++        append(result, tail);
++        append(result, "*");
++        return result;
 +    }
 +    if (min_items == 0) {
-+        return "(" + result + ")?";
++        std::string inner;
++        append(inner, item_rule);
++        for (int64_t i = 1; i < max_items; ++i) {
++            append(inner, " ");
++            append(inner, tail);
++            append(inner, "?");
++        }
++        result.clear();
++        append(result, "(");
++        append(result, inner);
++        append(result, ")?");
++        return result;
 +    }
-+    if (min_items < max_items) {
-+        std::string core = item_rule;
-+        for (int64_t i = 1; i < min_items; ++i) {
-+            core += " " + tail;
-+        }
-+        std::string out = core;
-+        for (int64_t i = min_items; i < max_items; ++i) {
-+            out += " (" + tail + ")?";
-+        }
-+        return out;
++    for (int64_t i = 1; i < min_items; ++i) {
++        append(result, " ");
++        append(result, tail);
++    }
++    for (int64_t i = min_items; i < max_items; ++i) {
++        append(result, " ");
++        append(result, tail);
++        append(result, "?");
 +    }
 +    return result;
 +}
