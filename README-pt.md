@@ -69,7 +69,7 @@ PYTHONPATH=python python3 -m llama_hardening check-weight-map models/mymodel mod
 PYTHONPATH=python python3 -m llama_hardening fetch https://example.com/model.gguf model.gguf sha256:<64-hex>
 
 # Testes
-python3 -m unittest discover -s tests -v  # 32 testes Python
+python3 -m unittest discover -s tests -v  # 33 testes Python
 
 # Testes dos auxiliares C++ (só o header novo é compilado — nunca código upstream)
 g++ -std=c++17 -Wall -Wextra -I cpp/include cpp/tests/test_hardening.cpp -o /tmp/test_hardening
