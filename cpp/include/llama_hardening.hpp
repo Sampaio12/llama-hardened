@@ -55,6 +55,7 @@ namespace llama_hardening {
 // Limits (single place so callers and tests agree)
 // ---------------------------------------------------------------------------
 inline constexpr int64_t kMaxSchemaItems   = 1'000'000;  // F1/F11 grammar cap
+inline constexpr int64_t kUnboundedItems   = -1;         // explicit unbounded maxItems sentinel
 inline constexpr int64_t kMaxRangeElements = 100'000;    // F2 Jinja range()
 inline constexpr size_t  kMaxJinjaOutput   = 1u << 20;    // F3 1 MiB output budget
 inline constexpr size_t  kMaxGrammarSize   = 1u << 20;    // F11 1 MiB grammar
@@ -107,77 +108,109 @@ inline int safe_stoi(std::string_view text, int fallback = 0) noexcept {
 inline std::string build_repetition(const std::string & item_rule,
                                     int64_t min_items, int64_t max_items,
                                     const std::string & separator_rule = "") {
-    min_items = std::clamp<int64_t>(min_items, 0, kMaxSchemaItems);
-    max_items = std::clamp<int64_t>(max_items, 0, kMaxSchemaItems);
-    if (min_items > max_items) {
-        max_items = min_items;
-    }
-    const bool has_max = max_items != kMaxSchemaItems;
+    auto append_checked = [](std::string & out, std::string_view part) {
+        if (out.size() > kMaxGrammarSize ||
+            part.size() > kMaxGrammarSize - out.size()) {
+            throw std::length_error("grammar exceeds 1 MiB hardening limit");
+        }
+        out.append(part);
+    };
 
+    if (max_items < kUnboundedItems) {
+        throw std::invalid_argument("max_items must be non-negative or kUnboundedItems");
+    }
+    min_items = std::clamp<int64_t>(min_items, 0, kMaxSchemaItems);
+    const bool unbounded = max_items == kUnboundedItems;
+    if (!unbounded) {
+        max_items = std::clamp<int64_t>(max_items, 0, kMaxSchemaItems);
+        if (min_items > max_items) {
+            max_items = min_items;
+        }
+    }
     if (max_items == 0) {
         return "";
     }
-    if (min_items == 0 && max_items == 1) {
-        return item_rule + "?";
+
+    std::string result;
+    append_checked(result, item_rule);
+    if (min_items == 0 && !unbounded && max_items == 1) {
+        result += "?";
+        return result;
     }
 
     if (separator_rule.empty()) {
-        if (min_items == 1 && !has_max) {
-            return item_rule + "+";
-        }
-        if (min_items == 0 && !has_max) {
-            return item_rule + "*";
-        }
-        return item_rule + "{" + std::to_string(min_items) + "," +
-               (has_max ? std::to_string(max_items) : "") + "}";
-    }
-
-    // With a separator, the first item is mandatory in the group and the
-    // rest are "(sep item)" repetitions.
-    const std::string tail = "(" + separator_rule + " " + item_rule + ")";
-    if (!has_max) {
-        // Unbounded: item (sep item)*  — or (item (sep item)*)? for min 0.
-        std::string result = item_rule + " " + tail + "*";
-        if (min_items == 0) {
-            result = "(" + result + ")?";
-        } else if (min_items > 1) {
-            // min > 1 unbounded: repeat the tail (min-1) extra times first.
-            std::string extra;
-            for (int64_t i = 1; i < min_items; ++i) {
-                extra += " " + tail;
+        if (unbounded && min_items == 1) {
+            result += "+";
+        } else if (unbounded && min_items == 0) {
+            result += "*";
+        } else {
+            result += "{";
+            result += std::to_string(min_items);
+            result += ",";
+            if (!unbounded) {
+                result += std::to_string(max_items);
             }
-            result = item_rule + extra + " " + tail + "*";
+            result += "}";
+        }
+        if (result.size() > kMaxGrammarSize) {
+            throw std::length_error("grammar exceeds 1 MiB hardening limit");
         }
         return result;
     }
 
-    // Bounded: iterative expansion, no recursion.
-    std::string result = item_rule;
-    for (int64_t i = 1; i < max_items; ++i) {
-        result += " " + tail;
-        if (i >= min_items) {
-            // Items beyond min_items are optional: wrap the tail group.
-            // We build outward: ( ... (tail)? )? would nest; instead mark
-            // optional tails by grouping from the end in a second pass.
+    std::string tail;
+    append_checked(tail, "(");
+    append_checked(tail, separator_rule);
+    append_checked(tail, " ");
+    append_checked(tail, item_rule);
+    append_checked(tail, ")");
+
+    if (unbounded) {
+        if (min_items == 0) {
+            std::string inner;
+            append_checked(inner, item_rule);
+            append_checked(inner, " ");
+            append_checked(inner, tail);
+            append_checked(inner, "*");
+            result.clear();
+            append_checked(result, "(");
+            append_checked(result, inner);
+            append_checked(result, ")?");
+            return result;
         }
-    }
-    if (min_items == 0) {
-        return "(" + result + ")?";
-    }
-    if (min_items < max_items) {
-        // Optional tail items, flat and unambiguous:
-        //   item tail tail (tail)? (tail)?
-        // i.e. the first (min_items-1) tails are mandatory, the rest are
-        // each independently optional.
-        std::string core = item_rule;
         for (int64_t i = 1; i < min_items; ++i) {
-            core += " " + tail;
+            append_checked(result, " ");
+            append_checked(result, tail);
         }
-        std::string out = core;
-        for (int64_t i = min_items; i < max_items; ++i) {
-            out += " (" + tail + ")?";
+        append_checked(result, " ");
+        append_checked(result, tail);
+        append_checked(result, "*");
+        return result;
+    }
+
+    if (min_items == 0) {
+        std::string inner;
+        append_checked(inner, item_rule);
+        for (int64_t i = 1; i < max_items; ++i) {
+            append_checked(inner, " ");
+            append_checked(inner, tail);
+            append_checked(inner, "?");
         }
-        return out;
+        result.clear();
+        append_checked(result, "(");
+        append_checked(result, inner);
+        append_checked(result, ")?");
+        return result;
+    }
+
+    for (int64_t i = 1; i < min_items; ++i) {
+        append_checked(result, " ");
+        append_checked(result, tail);
+    }
+    for (int64_t i = min_items; i < max_items; ++i) {
+        append_checked(result, " ");
+        append_checked(result, tail);
+        append_checked(result, "?");
     }
     return result;
 }
@@ -193,13 +226,15 @@ inline int64_t safe_range_count(int64_t start, int64_t stop, int64_t step) noexc
         return -1;
     }
     __int128 count = 0;
-    if (step > 0) {
+    const __int128 stride = static_cast<__int128>(step);
+    if (stride > 0) {
         if (stop > start) {
-            count = (static_cast<__int128>(stop) - start + step - 1) / step;
+            count = (static_cast<__int128>(stop) - start + stride - 1) / stride;
         }
     } else {
+        const __int128 positive_stride = -stride;
         if (stop < start) {
-            count = (static_cast<__int128>(start) - stop - step - 1) / (-step);
+            count = (static_cast<__int128>(start) - stop + positive_stride - 1) / positive_stride;
         }
     }
     if (count > kMaxRangeElements) {
@@ -215,14 +250,15 @@ inline int64_t safe_range_count(int64_t start, int64_t stop, int64_t step) noexc
 // ---------------------------------------------------------------------------
 inline bool repeat_string_checked(const std::string & str, int64_t repeat,
                                   std::string & out) {
-    if (repeat <= 0) {
+    if (repeat <= 0 || str.empty()) {
         return true;  // empty result, same as upstream for repeat <= 0
     }
-    const __int128 total = static_cast<__int128>(str.size()) * repeat;
-    if (total > static_cast<__int128>(kMaxJinjaOutput)) {
+    if (out.size() > kMaxJinjaOutput) {
         return false;
     }
-    if (out.size() + static_cast<size_t>(total) > kMaxJinjaOutput) {
+    const __int128 total = static_cast<__int128>(str.size()) * repeat;
+    const size_t remaining = kMaxJinjaOutput - out.size();
+    if (total > static_cast<__int128>(remaining)) {
         return false;
     }
     out.reserve(out.size() + static_cast<size_t>(total));
@@ -236,12 +272,12 @@ inline bool repeat_string_checked(const std::string & str, int64_t repeat,
 // Server M5: constant-time key comparison (no early exit on mismatch).
 // ---------------------------------------------------------------------------
 inline bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    const size_t max_size = std::max(a.size(), b.size());
+    size_t diff = a.size() ^ b.size();
+    for (size_t i = 0; i < max_size; ++i) {
+        const unsigned char av = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char bv = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<size_t>(av ^ bv);
     }
     return diff == 0;
 }
