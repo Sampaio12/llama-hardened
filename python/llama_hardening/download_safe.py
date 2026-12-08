@@ -144,7 +144,12 @@ class _PolicyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _safe_urlopen(request, *, timeout: float, allowed_hosts=None):
-    opener = urllib.request.build_opener(_PolicyRedirectHandler(allowed_hosts))
+    # Do not delegate DNS resolution to an ambient HTTP(S)_PROXY; the proxy
+    # could resolve a hostname differently after our destination check.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PolicyRedirectHandler(allowed_hosts),
+    )
     return opener.open(request, timeout=timeout)
 
 
