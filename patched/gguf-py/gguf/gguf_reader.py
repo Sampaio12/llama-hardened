@@ -9,9 +9,10 @@
 #     mapped file size and raises ValueError on truncation instead of
 #     silently returning a short/empty view (which let a truncated
 #     file drive a ~1e9-iteration array loop in _get_field_parts()).
-#   * H2: _build_tensors() now validates tensor dims (each dim > 0,
-#     n_elems > 0), quantized block divisibility, and that the tensor
-#     data offset is inside the data section and aligned.
+#   * H2: _build_tensors() validates tensor dims, quantized block
+#     divisibility, and data offsets.
+#   * H3: strings, arrays, tensor counts, and metadata fields have
+#     conservative caps to bound CPU and memory use on untrusted files.
 # All other behaviour is unchanged. See ../../AUDIT.md (GGUF H1/H2).
 #
 from __future__ import annotations
