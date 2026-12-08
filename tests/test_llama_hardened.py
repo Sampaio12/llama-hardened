@@ -193,6 +193,31 @@ class TestGGUFReaderBounds(unittest.TestCase):
         with self.assertRaises(ValueError):
             GGUFReader(self._write(_gguf_bytes(tensor_dims=(0,))))
 
+    def test_array_count_cap_rejected_before_iteration(self):
+        data = bytearray(_gguf_bytes())
+        # Replace the architecture STRING value with ARRAY(STRING, 1_000_001).
+        struct.pack_into("<I", data, 53, int(GGUFValueType.ARRAY))
+        struct.pack_into("<I", data, 57, int(GGUFValueType.STRING))
+        struct.pack_into("<Q", data, 61, 1_000_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(data)))
+
+    def test_tensor_and_metadata_count_caps_rejected(self):
+        tensor_count = bytearray(_gguf_bytes())
+        struct.pack_into("<Q", tensor_count, 8, 1_000_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(tensor_count)))
+
+        metadata_count = bytearray(_gguf_bytes())
+        struct.pack_into("<Q", metadata_count, 16, 100_001)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(bytes(metadata_count)))
+
+    def test_tensor_dimension_product_does_not_wrap(self):
+        huge = (2**64 - 1, 2**64 - 1)
+        with self.assertRaises(ValueError):
+            GGUFReader(self._write(_gguf_bytes(tensor_dims=huge)))
+
     def test_quantized_non_block_multiple_rejected(self):
         # Q4_0 (block 32) with 4 elements is not a whole number of blocks.
         with self.assertRaises(ValueError):
