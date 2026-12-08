@@ -45,7 +45,7 @@ Full evidence (file:line for every finding): [AUDIT.md](AUDIT.md).
 | Path | What it is |
 |---|---|
 | `patched/gguf-py/gguf/gguf_reader.py` | The one copied upstream file, with the GGUF H1/H2 bounds-check fixes applied. Drop-in replacement in a `gguf-py` tree. |
-| `python/llama_hardening/` | Stdlib-only Python helpers: weight-map validation, `trust_remote_code` scanner, bounded + SHA-256-verified downloads, SSRF policy. |
+| `python/llama_hardening/` | Stdlib-only Python helpers: weight-map validation, `trust_remote_code` scanner, bounded + SHA-256-verified downloads, redirect-aware SSRF policy. |
 | `cpp/include/llama_hardening.hpp` | Header-only C++ helpers: `safe_stoi`, iterative `build_repetition`, Jinja range/repeat caps, constant-time key compare, `safe_read_string_len`. |
 | `cpp/tests/test_hardening.cpp` | Test program for the C++ helpers. |
 | `patches/` | 10 unified diffs for the C++ fixes, each verified against the audited upstream code. Apply with `git apply`. |
@@ -64,7 +64,7 @@ PYTHONPATH=python python3 -m llama_hardening check-weight-map models/mymodel mod
 PYTHONPATH=python python3 -m llama_hardening fetch https://example.com/model.gguf model.gguf sha256:<64-hex>
 
 # Tests
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v  # 32 Python tests
 
 # C++ helper tests (only the new header is compiled — never upstream code)
 g++ -std=c++17 -Wall -Wextra -I cpp/include cpp/tests/test_hardening.cpp -o /tmp/test_hardening
